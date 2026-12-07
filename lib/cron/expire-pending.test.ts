@@ -23,6 +23,13 @@ function makeDeps(opts: {
   pendingFixtures: PendingFixtureRow[];
   creditFixtures?: CreditFixtureRow[];
   now?: Date;
+  /** F-162: make the credit-release write fail (simulated crash mid-sweep). */
+  failCreditRelease?: boolean;
+  /**
+   * F-162: ids whose booking the webhook confirms between the snapshot
+   * findMany and the flip — the flip skips them (status no longer PENDING).
+   */
+  confirmedMidSweep?: string[];
 }): {
   deps: ExpirePendingDeps;
   /** Cutoff captured from the snapshot findMany, fired on every run. */
@@ -34,6 +41,10 @@ function makeDeps(opts: {
     data: Record<string, unknown>;
   }>;
   creditReleases: Array<{ ids: string[]; released: string[] }>;
+  /** F-162: booking status by id, as committed (rolled back on tx failure). */
+  statusOf: Map<string, string>;
+  /** F-162: write calls that hit the root client instead of the tx client. */
+  writesOutsideTx: string[];
 } {
   const cutoffs: Date[] = [];
   const calls: Array<{
@@ -42,8 +53,15 @@ function makeDeps(opts: {
     data: Record<string, unknown>;
   }> = [];
   const creditReleases: Array<{ ids: string[]; released: string[] }> = [];
-  const fixtures = [...opts.pendingFixtures];
-  const credits = (opts.creditFixtures ?? []).map((c) => ({ ...c }));
+  let fixtures = [...opts.pendingFixtures];
+  let credits = (opts.creditFixtures ?? []).map((c) => ({ ...c }));
+  // Every pending fixture starts PENDING_PAYMENT; a flip moves it to
+  // PAYMENT_FAILED (and drops it from `fixtures`, which models "still pending").
+  const statusOf = new Map<string, string>(
+    opts.pendingFixtures.map((r) => [r.id, "PENDING_PAYMENT"]),
+  );
+  const writesOutsideTx: string[] = [];
+  let inTx = false;
 
   const findMany = vi.fn(
     async (args: { where: Record<string, unknown>; select: unknown }) => {
@@ -54,9 +72,14 @@ function makeDeps(opts: {
       const cutoff = where.createdAt?.lt ?? new Date(0);
       cutoffs.push(cutoff);
       if (where.status !== "PENDING_PAYMENT") return [];
-      return fixtures
+      const snapshot = fixtures
         .filter((row) => row.createdAt.getTime() < cutoff.getTime())
         .map((row) => ({ id: row.id }));
+      for (const id of opts.confirmedMidSweep ?? []) {
+        statusOf.set(id, "CONFIRMED");
+        fixtures = fixtures.filter((r) => r.id !== id);
+      }
+      return snapshot;
     },
   );
 
@@ -70,6 +93,7 @@ function makeDeps(opts: {
         status?: string;
         createdAt?: { lt?: Date };
       };
+      if (!inTx) writesOutsideTx.push("booking.updateMany");
       if (where.status !== "PENDING_PAYMENT") return { count: 0 };
       const cutoff = where.createdAt?.lt ?? new Date(0);
       const idSet = new Set(where.id?.in ?? []);
@@ -83,6 +107,7 @@ function makeDeps(opts: {
       for (const id of matched) {
         const idx = fixtures.findIndex((r) => r.id === id);
         if (idx >= 0) fixtures.splice(idx, 1);
+        statusOf.set(id, String(args.data.status));
       }
       return { count: matched.length };
     },
@@ -90,9 +115,16 @@ function makeDeps(opts: {
 
   const creditUpdateMany = vi.fn(
     async (args: {
-      where: { lockedByBookingId?: { in?: string[] }; status?: string };
+      where: {
+        lockedByBookingId?: { in?: string[] };
+        status?: string;
+        lockedByBooking?: { status?: string };
+      };
       data: Record<string, unknown>;
     }) => {
+      if (!inTx) writesOutsideTx.push("accountCredit.updateMany");
+      if (opts.failCreditRelease) throw new Error("connection reset");
+      const bookingStatus = args.where.lockedByBooking?.status;
       const ids = args.where.lockedByBookingId?.in ?? [];
       const idSet = new Set(ids);
       const released: string[] = [];
@@ -100,7 +132,9 @@ function makeDeps(opts: {
         if (
           credit.lockedByBookingId !== null &&
           idSet.has(credit.lockedByBookingId) &&
-          credit.status === args.where.status
+          credit.status === args.where.status &&
+          (bookingStatus === undefined ||
+            statusOf.get(credit.lockedByBookingId) === bookingStatus)
         ) {
           Object.assign(credit, args.data);
           released.push(credit.id);
@@ -111,17 +145,42 @@ function makeDeps(opts: {
     },
   );
 
+  const client = {
+    booking: { findMany, updateMany },
+    accountCredit: { updateMany: creditUpdateMany },
+  };
+  // Interactive-transaction stand-in: snapshot state, run the callback, restore
+  // the snapshot if it throws — the all-or-nothing contract Postgres gives us.
+  const $transaction = vi.fn(async (fn: (tx: typeof client) => unknown) => {
+    const saved = {
+      fixtures: [...fixtures],
+      credits: credits.map((c) => ({ ...c })),
+      statusOf: new Map(statusOf),
+    };
+    inTx = true;
+    try {
+      return await fn(client);
+    } catch (err) {
+      fixtures.splice(0, fixtures.length, ...saved.fixtures);
+      credits = saved.credits;
+      statusOf.clear();
+      for (const [k, v] of saved.statusOf) statusOf.set(k, v);
+      throw err;
+    } finally {
+      inTx = false;
+    }
+  });
+
   return {
     deps: {
-      prisma: {
-        booking: { findMany, updateMany },
-        accountCredit: { updateMany: creditUpdateMany },
-      } as unknown as ExpirePendingDeps["prisma"],
+      prisma: { ...client, $transaction } as unknown as ExpirePendingDeps["prisma"],
       now: opts.now ?? NOW,
     },
     cutoffs,
     calls,
     creditReleases,
+    statusOf,
+    writesOutsideTx,
   };
 }
 
@@ -223,5 +282,64 @@ describe("runExpirePendingCron", () => {
     expect(summary.flipped).toBe(0);
     expect(summary.creditsReleased).toBe(0);
     expect(creditReleases).toHaveLength(0);
+  });
+
+  test("F-162: booking flip + credit release both run inside one transaction", async () => {
+    const { deps, writesOutsideTx } = makeDeps({
+      pendingFixtures: [
+        { id: "stale_draft", createdAt: new Date(NOW.getTime() - 30 * 60_000) },
+      ],
+      creditFixtures: [
+        { id: "cr_1", lockedByBookingId: "stale_draft", status: "LOCKED" },
+      ],
+    });
+    await runExpirePendingCron(deps);
+    expect(deps.prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(writesOutsideTx).toEqual([]);
+  });
+
+  test("F-162: a crash in the credit release rolls back the flip, so the next sweep retries both", async () => {
+    const stale = { id: "stale_draft", createdAt: new Date(NOW.getTime() - 30 * 60_000) };
+    const failing = makeDeps({
+      pendingFixtures: [stale],
+      creditFixtures: [
+        { id: "cr_1", lockedByBookingId: "stale_draft", status: "LOCKED" },
+      ],
+      failCreditRelease: true,
+    });
+    await expect(runExpirePendingCron(failing.deps)).rejects.toThrow(
+      "connection reset",
+    );
+    // Not stranded as PAYMENT_FAILED-with-LOCKED-credits: still pending, so the
+    // next run picks it up again.
+    expect(failing.statusOf.get("stale_draft")).toBe("PENDING_PAYMENT");
+    const retry = await runExpirePendingCron({
+      ...failing.deps,
+      prisma: makeDeps({
+        pendingFixtures: [stale],
+        creditFixtures: [
+          { id: "cr_1", lockedByBookingId: "stale_draft", status: "LOCKED" },
+        ],
+      }).deps.prisma,
+    });
+    expect(retry).toMatchObject({ flipped: 1, creditsReleased: 1 });
+  });
+
+  test("F-162: a draft confirmed mid-sweep keeps its LOCKED credit (only flipped bookings release)", async () => {
+    const { deps, creditReleases, statusOf } = makeDeps({
+      pendingFixtures: [
+        { id: "expired", createdAt: new Date(NOW.getTime() - 30 * 60_000) },
+        { id: "paid_late", createdAt: new Date(NOW.getTime() - 30 * 60_000) },
+      ],
+      creditFixtures: [
+        { id: "cr_expired", lockedByBookingId: "expired", status: "LOCKED" },
+        { id: "cr_paid", lockedByBookingId: "paid_late", status: "LOCKED" },
+      ],
+      confirmedMidSweep: ["paid_late"],
+    });
+    const summary = await runExpirePendingCron(deps);
+    expect(summary).toMatchObject({ flipped: 1, creditsReleased: 1 });
+    expect(statusOf.get("paid_late")).toBe("CONFIRMED");
+    expect(creditReleases[0]!.released).toEqual(["cr_expired"]);
   });
 });

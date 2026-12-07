@@ -122,6 +122,8 @@ function makeDeps(overrides?: {
    * simulate a concurrent draft grabbing a credit between read and write.
    */
   lockCountOverride?: number;
+  /** F-162: make the booking INSERT throw (e.g. the slot exclusion constraint). */
+  bookingCreateError?: Error;
 }) {
   const created: Array<{ id: string; data: unknown }> = [];
   const updates: Array<{ id: string; stripePaymentIntentId: string }> = [];
@@ -136,6 +138,7 @@ function makeDeps(overrides?: {
   const synced: string[] = [];
 
   const bookingCreate = vi.fn(async (args: { data: unknown }) => {
+    if (overrides?.bookingCreateError) throw overrides.bookingCreateError;
     const id = `book_${created.length + 1}`;
     created.push({ id, data: args.data });
     return { id };
@@ -1089,5 +1092,54 @@ describe("createBookingDraftWith — F-155 promo codes", () => {
       discountCode: "NOPE",
     });
     expect(result).toEqual({ ok: false, error: "PROMO_INVALID" });
+  });
+});
+
+describe("createBookingDraftWith — F-162 slot double-booking guard", () => {
+  // What Prisma throws (both the Neon adapter and the native engine) when the
+  // Postgres exclusion constraint rejects the INSERT: no Prisma error code, the
+  // SQLSTATE + constraint name live in the message. Captured from the dev DB.
+  const overlapError = () =>
+    new Error(
+      'Invalid `tx.booking.create()` invocation: Error occurred during query execution: ' +
+        'ConnectorError(... PostgresError { code: "23P01", message: "conflicting key value ' +
+        'violates exclusion constraint \\"Booking_instructor_slot_no_overlap\\"" ...',
+    );
+
+  test("a concurrent draft that won the slot → exclusion violation maps to SLOT_TAKEN, no PaymentIntent", async () => {
+    const { deps, enginePrisma, spies } = makeDeps({
+      bookingCreateError: overlapError(),
+    });
+
+    const result = await createBookingDraftWith(deps, enginePrisma, VALID_INPUT);
+
+    expect(result).toEqual({ ok: false, error: "SLOT_TAKEN" });
+    expect(spies.paymentIntentCreate).not.toHaveBeenCalled();
+  });
+
+  test("zero-charge path: a lost race returns SLOT_TAKEN without dispatching the confirmation", async () => {
+    const { deps, enginePrisma, spies, dispatched } = makeDeps({
+      credits: [{ id: "cr1", amountCents: 50000, expiresAt: new Date("2026-12-31T00:00:00.000Z") }],
+      bookingCreateError: overlapError(),
+    });
+
+    const result = await createBookingDraftWith(deps, enginePrisma, {
+      ...VALID_INPUT,
+      creditIds: ["cr1"],
+    });
+
+    expect(result).toEqual({ ok: false, error: "SLOT_TAKEN" });
+    expect(dispatched).toEqual([]);
+    expect(spies.paymentIntentCreate).not.toHaveBeenCalled();
+  });
+
+  test("any other DB error still propagates (not swallowed as SLOT_TAKEN)", async () => {
+    const { deps, enginePrisma } = makeDeps({
+      bookingCreateError: new Error("connection reset"),
+    });
+
+    await expect(
+      createBookingDraftWith(deps, enginePrisma, VALID_INPUT),
+    ).rejects.toThrow("connection reset");
   });
 });
