@@ -444,10 +444,11 @@ model Tip {
 
 /// Idempotency ledger for inbound provider webhooks (Stripe today, room for
 /// Resend / Google later). Architecture.md ADR-006: insert on receipt with
-/// `skipDuplicates`; if the row already exists, the webhook is a retry and
-/// we return 200 without re-processing. `processedAt` is set only after the
-/// handler finishes successfully so a crash mid-processing leaves the row
-/// re-claimable by manual replay.
+/// `skipDuplicates`; the insert is the processing lock. Only a row with
+/// `processedAt` set is answered as a duplicate (200, no re-processing).
+/// F-161: a failed handler deletes its unprocessed row and returns 500 so
+/// Stripe's retry reprocesses; an unprocessed row older than the stale window
+/// (crashed invocation) is reclaimed by bumping `receivedAt`.
 model WebhookEvent {
   /// Provider event id (Stripe `event.id`). Globally unique per provider.
   id          String    @id

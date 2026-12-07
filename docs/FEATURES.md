@@ -3542,6 +3542,19 @@ Las 28 acciones GenScore quedan cubiertas; F-148 es aditivo (gap de la auditorí
 - Tests: Vitest render del template por locale.
 - Refs: F-159, `lib/email/templates/booking-confirmed.tsx`
 
+### F-161 — Stripe webhook: un handler que falla deja el evento marcado como "duplicate" y la reserva pagada nunca se confirma
+
+- Sprint: pagos / fiabilidad · Estado: in progress (2026-12-07) · Prioridad: P1
+- Motivación: `handleStripeWebhook` inserta la fila `WebhookEvent` (dedup) **antes** de procesar. Si el handler lanza (error transitorio de BD), Stripe reintenta, el insert encuentra la fila y responde `200 duplicate` sin reprocesar. La reserva queda en `PENDING_PAYMENT` y a los 15 min el cron `expire-pending` la pasa a `PAYMENT_FAILED` aunque el cliente pagó. Además, confirmar reserva + liquidar créditos eran dos escrituras sueltas: un fallo entre ambas dejaba créditos `LOCKED` y el reintento salía temprano por el guard de estado.
+- AC:
+  - [ ] Si el handler lanza, se borra la fila de dedup (sólo si `processedAt` es null) y se responde 500 → el reintento de Stripe reprocesa.
+  - [ ] Una fila con `processedAt = null` cuyo `receivedAt` supera la ventana de stale (crash del proceso) se reclama atómicamente y se reprocesa; una reciente (otra entrega en curso) responde 500 para que Stripe reintente más tarde.
+  - [ ] Sólo `processedAt` no nulo responde `200 duplicate`.
+  - [ ] `payment_intent.succeeded`/`payment_failed`/`canceled`: cambio de estado de la reserva + créditos en un único `$transaction`.
+- Tests: Vitest en `lib/stripe/handle-webhook.test.ts` (fallo → 500 + fila liberada → reintento confirma; fila stale reclamada; fila en curso → 500; rollback de reserva si falla la liquidación de créditos).
+- Fuera de alcance: carrera de doble reserva del mismo slot y atomicidad de `lib/cron/expire-pending.ts` (riesgos medios del artifact de arquitectura).
+- Refs: F-161, F-044, F-060, `lib/stripe/handle-webhook.ts`, `app/api/webhooks/stripe/route.ts`
+
 ---
 
 ## Bloqueantes / decisiones abiertas (consolidadas)

@@ -4,6 +4,7 @@ import { BookingStatus, CreditStatus } from "@prisma/client";
 
 import {
   handleStripeWebhook,
+  WEBHOOK_STALE_CLAIM_MS,
   type StripeWebhookVerifier,
   type WebhookEventStore,
 } from "./handle-webhook";
@@ -42,15 +43,25 @@ type CreditRow = {
   status: CreditStatus;
 };
 
+type EventRow = { receivedAt: Date; processedAt: Date | null };
+
 function makePrisma(opts: {
   /** Webhook event ids already processed. */
   existingEvents?: Set<string>;
+  /** F-161: event rows inserted but never marked processed. */
+  pendingEvents?: Array<{ id: string; receivedAt: Date }>;
   /** Seed bookings keyed by stripePaymentIntentId. */
   bookings?: BookingRow[];
   /** F-060: credits locked/used by a draft, for settle/release assertions. */
   credits?: CreditRow[];
 }) {
-  const existingEvents = opts.existingEvents ?? new Set<string>();
+  const events = new Map<string, EventRow>();
+  for (const id of opts.existingEvents ?? []) {
+    events.set(id, { receivedAt: new Date(0), processedAt: new Date(0) });
+  }
+  for (const e of opts.pendingEvents ?? []) {
+    events.set(e.id, { receivedAt: e.receivedAt, processedAt: null });
+  }
   const bookings = new Map<string, BookingRow>(
     (opts.bookings ?? []).map((b) => [b.stripePaymentIntentId, b]),
   );
@@ -67,21 +78,52 @@ function makePrisma(opts: {
     async (args: { data: Array<{ id: string }> }) => {
       let inserted = 0;
       for (const row of args.data) {
-        if (!existingEvents.has(row.id)) {
-          existingEvents.add(row.id);
+        if (!events.has(row.id)) {
+          events.set(row.id, { receivedAt: new Date(), processedAt: null });
           inserted++;
         }
       }
       return { count: inserted };
     },
   );
+  const eventFindUnique = vi.fn(async (args: { where: { id: string } }) => {
+    const row = events.get(args.where.id);
+    return row ? { processedAt: row.processedAt } : null;
+  });
   const eventUpdate = vi.fn(
     async (args: { where: { id: string }; data: { processedAt: Date } }) => {
       eventUpdates.push({
         id: args.where.id,
         processedAt: args.data.processedAt,
       });
+      const row = events.get(args.where.id);
+      if (row) row.processedAt = args.data.processedAt;
       return { id: args.where.id };
+    },
+  );
+  const eventUpdateMany = vi.fn(
+    async (args: {
+      where: { id: string; processedAt: null; receivedAt: { lt: Date } };
+      data: { receivedAt: Date };
+    }) => {
+      const row = events.get(args.where.id);
+      if (
+        !row ||
+        row.processedAt !== null ||
+        !(row.receivedAt < args.where.receivedAt.lt)
+      ) {
+        return { count: 0 };
+      }
+      row.receivedAt = args.data.receivedAt;
+      return { count: 1 };
+    },
+  );
+  const eventDeleteMany = vi.fn(
+    async (args: { where: { id: string; processedAt: null } }) => {
+      const row = events.get(args.where.id);
+      if (!row || row.processedAt !== null) return { count: 0 };
+      events.delete(args.where.id);
+      return { count: 1 };
     },
   );
   const bookingFindUnique = vi.fn(
@@ -129,11 +171,39 @@ function makePrisma(opts: {
     },
   );
 
-  const prisma = {
-    webhookEvent: { createMany: eventCreateMany, update: eventUpdate },
+  const client = {
+    webhookEvent: {
+      createMany: eventCreateMany,
+      findUnique: eventFindUnique,
+      update: eventUpdate,
+      updateMany: eventUpdateMany,
+      deleteMany: eventDeleteMany,
+    },
     booking: { findUnique: bookingFindUnique, update: bookingUpdate },
     accountCredit: { updateMany: creditUpdateMany },
-  } as unknown as WebhookEventStore;
+  };
+  // Interactive transaction with real rollback: snapshot the mutable rows and
+  // restore them if the callback throws.
+  const transaction = vi.fn(
+    async <T,>(fn: (tx: typeof client) => Promise<T>): Promise<T> => {
+      const bookingSnap = [...bookings.values()].map((b) => ({ ...b }));
+      const creditSnap = credits.map((c) => ({ ...c }));
+      try {
+        return await fn(client);
+      } catch (err) {
+        for (const snap of bookingSnap) {
+          const row = bookings.get(snap.stripePaymentIntentId);
+          if (row) {
+            for (const k of Object.keys(row)) delete (row as Record<string, unknown>)[k];
+            Object.assign(row, snap);
+          }
+        }
+        creditSnap.forEach((snap, i) => Object.assign(credits[i]!, snap));
+        throw err;
+      }
+    },
+  );
+  const prisma = { ...client, $transaction: transaction } as unknown as WebhookEventStore;
 
   return {
     prisma,
@@ -141,9 +211,15 @@ function makePrisma(opts: {
     bookingUpdates,
     creditUpdates,
     credits,
+    events,
+    bookings,
     spies: {
       eventCreateMany,
+      eventFindUnique,
       eventUpdate,
+      eventUpdateMany,
+      eventDeleteMany,
+      transaction,
       bookingFindUnique,
       bookingUpdate,
       creditUpdateMany,
@@ -729,5 +805,124 @@ describe("handleStripeWebhook — F-060 credit settlement", () => {
     expect(out.status).toBe(200);
     expect(credits[0]!.status).toBe(CreditStatus.ACTIVE);
     expect(credits[0]!.lockedByBookingId).toBeNull();
+  });
+});
+
+describe("handleStripeWebhook — F-161 retry after a failed handler", () => {
+  const SIGNED = { rawBody: "{}", signature: "t=1,v1=ok", secret: "whsec_test" };
+
+  test("handler failure → 500, claim released, Stripe retry confirms the booking", async () => {
+    const onError = vi.fn();
+    const { prisma, spies, events, bookings, credits } = makePrisma({
+      bookings: [
+        { id: "bk_1", stripePaymentIntentId: "pi_1", status: BookingStatus.PENDING_PAYMENT },
+      ],
+      credits: [
+        { id: "cr_1", lockedByBookingId: "bk_1", usedOnBookingId: null, status: CreditStatus.LOCKED },
+      ],
+    });
+    const stripe = makeStripe({
+      event: paymentIntentEvent("evt_fail", "payment_intent.succeeded", { id: "pi_1" }),
+    });
+    spies.bookingFindUnique.mockRejectedValueOnce(new Error("db_connection_reset"));
+
+    const first = await handleStripeWebhook({ ...SIGNED, stripe, prisma, onError });
+
+    expect(first.status).toBe(500);
+    expect(events.has("evt_fail")).toBe(false);
+    expect(onError).toHaveBeenCalledWith(
+      expect.any(Error),
+      expect.objectContaining({ stage: "route_event", eventId: "evt_fail" }),
+    );
+
+    const retry = await handleStripeWebhook({ ...SIGNED, stripe, prisma, onError });
+
+    expect(retry).toEqual({ status: 200, body: { ok: true } });
+    expect(bookings.get("pi_1")?.status).toBe(BookingStatus.CONFIRMED);
+    expect(credits[0]?.status).toBe(CreditStatus.USED);
+    expect(events.get("evt_fail")?.processedAt).toBeInstanceOf(Date);
+  });
+
+  test("credit settlement failure rolls back the CONFIRMED flip, so the retry settles both", async () => {
+    const { prisma, spies, bookings, credits } = makePrisma({
+      bookings: [
+        { id: "bk_2", stripePaymentIntentId: "pi_2", status: BookingStatus.PENDING_PAYMENT },
+      ],
+      credits: [
+        { id: "cr_2", lockedByBookingId: "bk_2", usedOnBookingId: null, status: CreditStatus.LOCKED },
+      ],
+    });
+    const stripe = makeStripe({
+      event: paymentIntentEvent("evt_split", "payment_intent.succeeded", { id: "pi_2" }),
+    });
+    spies.creditUpdateMany.mockRejectedValueOnce(new Error("serialization_failure"));
+
+    const first = await handleStripeWebhook({ ...SIGNED, stripe, prisma });
+    expect(first.status).toBe(500);
+    expect(bookings.get("pi_2")?.status).toBe(BookingStatus.PENDING_PAYMENT);
+    expect(credits[0]?.status).toBe(CreditStatus.LOCKED);
+
+    const retry = await handleStripeWebhook({ ...SIGNED, stripe, prisma });
+    expect(retry.status).toBe(200);
+    expect(bookings.get("pi_2")?.status).toBe(BookingStatus.CONFIRMED);
+    expect(credits[0]?.status).toBe(CreditStatus.USED);
+  });
+
+  test("a recent unprocessed row (another delivery in flight) → 500, no routing", async () => {
+    const now = new Date("2026-12-07T12:00:00Z");
+    const { prisma, spies } = makePrisma({
+      pendingEvents: [{ id: "evt_busy", receivedAt: new Date(now.getTime() - 30_000) }],
+    });
+    const stripe = makeStripe({
+      event: paymentIntentEvent("evt_busy", "payment_intent.succeeded", { id: "pi_x" }),
+    });
+
+    const out = await handleStripeWebhook({ ...SIGNED, stripe, prisma, now });
+
+    expect(out.status).toBe(500);
+    expect(spies.bookingFindUnique).not.toHaveBeenCalled();
+    expect(spies.eventDeleteMany).not.toHaveBeenCalled();
+  });
+
+  test("a stale unprocessed row (crashed invocation) is reclaimed and processed", async () => {
+    const now = new Date("2026-12-07T12:00:00Z");
+    const { prisma, events, bookings } = makePrisma({
+      pendingEvents: [
+        { id: "evt_stale", receivedAt: new Date(now.getTime() - WEBHOOK_STALE_CLAIM_MS - 1) },
+      ],
+      bookings: [
+        { id: "bk_3", stripePaymentIntentId: "pi_3", status: BookingStatus.PENDING_PAYMENT },
+      ],
+    });
+    const stripe = makeStripe({
+      event: paymentIntentEvent("evt_stale", "payment_intent.succeeded", { id: "pi_3" }),
+    });
+
+    const out = await handleStripeWebhook({ ...SIGNED, stripe, prisma, now });
+
+    expect(out).toEqual({ status: 200, body: { ok: true } });
+    expect(bookings.get("pi_3")?.status).toBe(BookingStatus.CONFIRMED);
+    expect(events.get("evt_stale")?.processedAt).toBeInstanceOf(Date);
+  });
+
+  test("payment_failed: booking flip and credit release roll back together", async () => {
+    const { prisma, spies, bookings, credits } = makePrisma({
+      bookings: [
+        { id: "bk_4", stripePaymentIntentId: "pi_4", status: BookingStatus.PENDING_PAYMENT },
+      ],
+      credits: [
+        { id: "cr_4", lockedByBookingId: "bk_4", usedOnBookingId: null, status: CreditStatus.LOCKED },
+      ],
+    });
+    const stripe = makeStripe({
+      event: paymentIntentEvent("evt_pf", "payment_intent.payment_failed", { id: "pi_4" }),
+    });
+    spies.creditUpdateMany.mockRejectedValueOnce(new Error("timeout"));
+
+    const out = await handleStripeWebhook({ ...SIGNED, stripe, prisma });
+
+    expect(out.status).toBe(500);
+    expect(bookings.get("pi_4")?.status).toBe(BookingStatus.PENDING_PAYMENT);
+    expect(credits[0]?.status).toBe(CreditStatus.LOCKED);
   });
 });

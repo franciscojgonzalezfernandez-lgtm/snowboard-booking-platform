@@ -16,11 +16,30 @@ export type StripeWebhookVerifier = {
   };
 };
 
+/**
+ * F-161: how long an unprocessed `WebhookEvent` row counts as "another delivery
+ * is working on it". Past this, the row is treated as left behind by a crashed
+ * invocation and may be reclaimed. Must exceed the function's max duration
+ * (Vercel default 300 s) so a slow-but-alive handler is never processed twice.
+ */
+export const WEBHOOK_STALE_CLAIM_MS = 10 * 60 * 1000;
+
+/** Writes that must land together (booking status + its credits), F-161. */
+export type WebhookTx = {
+  booking: Pick<PrismaClient["booking"], "update">;
+  accountCredit: Pick<PrismaClient["accountCredit"], "updateMany">;
+};
+
 export type WebhookEventStore = {
-  webhookEvent: Pick<PrismaClient["webhookEvent"], "createMany" | "update">;
+  webhookEvent: Pick<
+    PrismaClient["webhookEvent"],
+    "createMany" | "findUnique" | "update" | "updateMany" | "deleteMany"
+  >;
   booking: Pick<PrismaClient["booking"], "findUnique" | "update">;
   /** F-060: credits locked at draft time settle/unlock based on payment fate. */
   accountCredit: Pick<PrismaClient["accountCredit"], "updateMany">;
+  /** Method syntax on purpose: lets the real PrismaClient satisfy this slice. */
+  $transaction<T>(fn: (tx: WebhookTx) => Promise<T>): Promise<T>;
 };
 
 export type DispatchBookingConfirmedEmail = (
@@ -49,6 +68,8 @@ export type HandleWebhookOptions = {
    * the booking — the event is reconcilable later.
    */
   syncCalendarOnConfirm?: (bookingId: string) => Promise<void>;
+  /** Reference clock for the stale-claim window; tests inject a fixed Date. */
+  now?: Date;
 };
 
 /**
@@ -59,11 +80,14 @@ export type HandleWebhookOptions = {
  *   1. Reject if secret is missing (500 — wiring bug, not Stripe's fault).
  *   2. Reject if signature header is missing (400).
  *   3. Verify signature via Stripe SDK; reject if invalid (400).
- *   4. Insert event row with skipDuplicates — if 0 inserted, Stripe is retrying
- *      a previously-processed event. Return 200 with duplicate flag.
+ *   4. Claim the event (F-161, see `claimEvent`): only a row with
+ *      `processedAt` set is a true duplicate (200 + duplicate flag). A
+ *      recent unprocessed row means another delivery is mid-flight → 500 so
+ *      Stripe retries later; a stale one is reclaimed and reprocessed.
  *   5. Route the event to a per-type handler (F-044). Mark `processedAt`
- *      after the handler completes — a thrown handler keeps the row pending
- *      so Stripe retries hit the duplicate gate again next time.
+ *      after the handler completes. If the handler throws, release the claim
+ *      (delete the unprocessed row) and return 500, so Stripe's retry
+ *      reprocesses the event instead of hitting the duplicate gate.
  */
 export async function handleStripeWebhook(
   opts: HandleWebhookOptions,
@@ -100,13 +124,12 @@ export async function handleStripeWebhook(
     };
   }
 
-  const inserted = await opts.prisma.webhookEvent.createMany({
-    data: [{ id: event.id, source: "stripe", type: event.type }],
-    skipDuplicates: true,
-  });
-
-  if (inserted.count === 0) {
+  const claim = await claimEvent(event, opts, opts.now ?? new Date());
+  if (claim === "processed") {
     return { status: 200, body: { ok: true, duplicate: true } };
+  }
+  if (claim === "in_flight") {
+    return { status: 500, body: { error: "Event is being processed; retry later" } };
   }
 
   const dispatch =
@@ -115,7 +138,26 @@ export async function handleStripeWebhook(
       /* no-op until F-045 */
     });
 
-  await routeEvent(event, opts, dispatch);
+  try {
+    await routeEvent(event, opts, dispatch);
+  } catch (err) {
+    opts.onError?.(err, {
+      stage: "route_event",
+      eventId: event.id,
+      eventType: event.type,
+    });
+    // F-161: release the claim so Stripe's retry reprocesses the event. Keyed
+    // on `processedAt: null` so a finished row is never deleted. If the release
+    // itself fails, the stale-claim window in `claimEvent` recovers the event.
+    try {
+      await opts.prisma.webhookEvent.deleteMany({
+        where: { id: event.id, processedAt: null },
+      });
+    } catch (releaseErr) {
+      opts.onError?.(releaseErr, { stage: "release_claim", eventId: event.id });
+    }
+    return { status: 500, body: { error: "Webhook handler failed" } };
+  }
 
   await opts.prisma.webhookEvent.update({
     where: { id: event.id },
@@ -123,6 +165,54 @@ export async function handleStripeWebhook(
   });
 
   return { status: 200, body: { ok: true } };
+}
+
+type ClaimResult = "claimed" | "processed" | "in_flight";
+
+/**
+ * F-161: take ownership of an event before processing it.
+ *
+ * The `WebhookEvent` insert is the lock: exactly one concurrent delivery
+ * inserts the row. When the row already exists:
+ *   - `processedAt` set        → a previous delivery finished: duplicate.
+ *   - unprocessed, recent      → another delivery is mid-flight: let Stripe
+ *                                retry later rather than ack and lose it.
+ *   - unprocessed, stale       → its invocation crashed before finishing or
+ *                                releasing; reclaim it atomically by bumping
+ *                                `receivedAt` (the guard means one winner).
+ */
+async function claimEvent(
+  event: Stripe.Event,
+  opts: HandleWebhookOptions,
+  now: Date,
+): Promise<ClaimResult> {
+  const insert = () =>
+    opts.prisma.webhookEvent.createMany({
+      data: [{ id: event.id, source: "stripe", type: event.type }],
+      skipDuplicates: true,
+    });
+
+  if ((await insert()).count === 1) return "claimed";
+
+  const row = await opts.prisma.webhookEvent.findUnique({
+    where: { id: event.id },
+    select: { processedAt: true },
+  });
+  if (!row) {
+    // Released by a failed delivery between our insert and read: try once more.
+    return (await insert()).count === 1 ? "claimed" : "in_flight";
+  }
+  if (row.processedAt) return "processed";
+
+  const taken = await opts.prisma.webhookEvent.updateMany({
+    where: {
+      id: event.id,
+      processedAt: null,
+      receivedAt: { lt: new Date(now.getTime() - WEBHOOK_STALE_CLAIM_MS) },
+    },
+    data: { receivedAt: now },
+  });
+  return taken.count === 1 ? "claimed" : "in_flight";
 }
 
 async function routeEvent(
@@ -206,24 +296,29 @@ async function onPaymentIntentSucceeded(
     return;
   }
 
-  await opts.prisma.booking.update({
-    where: { id: booking.id },
-    data: {
-      status: BookingStatus.CONFIRMED,
-      paidAt: new Date(),
-    },
-  });
+  // F-161: status flip + credit settlement commit together. Split, a failure
+  // on the credit write left the booking CONFIRMED with credits LOCKED, and a
+  // retry exited at the status guard above without ever settling them.
+  await opts.prisma.$transaction(async (tx) => {
+    await tx.booking.update({
+      where: { id: booking.id },
+      data: {
+        status: BookingStatus.CONFIRMED,
+        paidAt: new Date(),
+      },
+    });
 
-  // F-060: settle credits that funded the cash-discounted portion. Keyed on
-  // `lockedByBookingId` + `status: LOCKED` so a Stripe retry (or any second
-  // pass) is a no-op — the second update matches 0 rows.
-  await opts.prisma.accountCredit.updateMany({
-    where: { lockedByBookingId: booking.id, status: CreditStatus.LOCKED },
-    data: {
-      status: CreditStatus.USED,
-      usedAt: new Date(),
-      usedOnBookingId: booking.id,
-    },
+    // F-060: settle credits that funded the cash-discounted portion. Keyed on
+    // `lockedByBookingId` + `status: LOCKED` so a Stripe retry (or any second
+    // pass) is a no-op — the second update matches 0 rows.
+    await tx.accountCredit.updateMany({
+      where: { lockedByBookingId: booking.id, status: CreditStatus.LOCKED },
+      data: {
+        status: CreditStatus.USED,
+        usedAt: new Date(),
+        usedOnBookingId: booking.id,
+      },
+    });
   });
 
   try {
@@ -260,16 +355,17 @@ async function onPaymentIntentFailed(
   );
   if (!booking) return;
 
-  await opts.prisma.booking.update({
-    where: { id: booking.id },
-    data: {
-      status: BookingStatus.PAYMENT_FAILED,
-      failureReason:
-        pi.last_payment_error?.message ?? pi.last_payment_error?.code ?? null,
-    },
+  await opts.prisma.$transaction(async (tx) => {
+    await tx.booking.update({
+      where: { id: booking.id },
+      data: {
+        status: BookingStatus.PAYMENT_FAILED,
+        failureReason:
+          pi.last_payment_error?.message ?? pi.last_payment_error?.code ?? null,
+      },
+    });
+    await releaseLockedCredits(booking.id, tx);
   });
-
-  await releaseLockedCredits(booking.id, opts);
 }
 
 async function onPaymentIntentCanceled(
@@ -283,12 +379,13 @@ async function onPaymentIntentCanceled(
   );
   if (!booking) return;
 
-  await opts.prisma.booking.update({
-    where: { id: booking.id },
-    data: { status: BookingStatus.CANCELLED_BY_SYSTEM },
+  await opts.prisma.$transaction(async (tx) => {
+    await tx.booking.update({
+      where: { id: booking.id },
+      data: { status: BookingStatus.CANCELLED_BY_SYSTEM },
+    });
+    await releaseLockedCredits(booking.id, tx);
   });
-
-  await releaseLockedCredits(booking.id, opts);
 }
 
 /**
@@ -298,9 +395,9 @@ async function onPaymentIntentCanceled(
  */
 async function releaseLockedCredits(
   bookingId: string,
-  opts: HandleWebhookOptions,
+  tx: WebhookTx,
 ): Promise<void> {
-  await opts.prisma.accountCredit.updateMany({
+  await tx.accountCredit.updateMany({
     where: { lockedByBookingId: bookingId, status: CreditStatus.LOCKED },
     data: { status: CreditStatus.ACTIVE, lockedByBookingId: null },
   });
