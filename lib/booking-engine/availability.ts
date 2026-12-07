@@ -26,6 +26,9 @@ export const BUFFER_MINUTES = 0;
 /** Minimum advance time before a class for clients without prior same-day booking. */
 export const ADVANCE_MINUTES = 24 * 60;
 
+// Keep in sync with the WHERE clause of the DB exclusion constraint
+// `Booking_instructor_slot_no_overlap` (F-162, migration 20261207120000): the
+// DB refuses to overlap exactly the statuses the engine treats as occupying.
 const OCCUPYING_STATUSES: ReadonlySet<BookingStatus> = new Set<BookingStatus>([
   BookingStatus.PENDING_PAYMENT,
   BookingStatus.CONFIRMED,

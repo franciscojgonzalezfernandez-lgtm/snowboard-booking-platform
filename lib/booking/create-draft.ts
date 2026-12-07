@@ -15,6 +15,7 @@ import {
   resolvePriceCents,
 } from "@/lib/pricing/get-price";
 import { resolveDiscountWith } from "@/lib/booking/discount";
+import { isSlotOverlapViolation } from "@/lib/booking/slot-overlap";
 import {
   createBookingDraftSchema,
   type CreateBookingDraftInput,
@@ -316,6 +317,10 @@ export async function createBookingDraftWith(
     anchorTime: data.time,
     duration: data.duration,
   });
+  // Fast path only: this read runs outside the transaction, so it cannot stop
+  // two concurrent drafts for the same slot. The DB exclusion constraint
+  // `Booking_instructor_slot_no_overlap` (F-162) is the real guard — see the
+  // catch around `$transaction` below.
   if (!available) return { ok: false, error: "SLOT_TAKEN" };
 
   // F-122 damage cap: bound how many slots one booker can hold unpaid at once.
@@ -593,6 +598,13 @@ export async function createBookingDraftWith(
   } catch (err) {
     if (err instanceof CreditConflictError) {
       return { ok: false, error: "CREDIT_NOT_APPLICABLE" };
+    }
+    // F-162: a concurrent draft committed an overlapping booking for this
+    // instructor between our availability check and this INSERT. The DB
+    // exclusion constraint rejected ours (and rolled back the whole transaction,
+    // credit locks included) — same outcome as the pre-check finding it taken.
+    if (isSlotOverlapViolation(err)) {
+      return { ok: false, error: "SLOT_TAKEN" };
     }
     throw err;
   }
