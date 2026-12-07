@@ -298,6 +298,7 @@ enum CreditStatus      { ACTIVE, LOCKED, USED, EXPIRED }
 ### ADR-006 — Stripe webhooks idempotentes vía `event.id`
 - **Contexto:** Stripe puede reintentar webhooks; sin deduplicación se procesarían pagos múltiples veces.
 - **Decisión:** tabla `webhookEvent (id, processedAt)` con `event.id` como PK. Antes de procesar: `INSERT ... ON CONFLICT DO NOTHING`; si conflicto, skip.
+- **Enmienda F-161 (2026-12-07):** "conflicto" sólo es duplicado si `processedAt` está puesto. Si el handler lanza, se borra la fila sin procesar y se responde 500 para que el reintento de Stripe reprocese; una fila sin procesar con `receivedAt` más viejo que `WEBHOOK_STALE_CLAIM_MS` (10 min, crash de la invocación) se reclama con un `updateMany` guardado; una reciente responde 500 (otra entrega en curso). Cambio de estado de reserva + créditos en un solo `$transaction`. Antes, un fallo transitorio dejaba la reserva pagada en `PENDING_PAYMENT` y el cron la expiraba.
 - **Coste:** una tabla extra; barrer entradas >30 días con cron.
 
 ### ADR-007 — Refresh tokens Google encriptados AES-256-GCM
