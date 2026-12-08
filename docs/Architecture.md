@@ -46,7 +46,7 @@ snowboard-booking/
 │   ├── PRD.md                       # Producto/negocio
 │   ├── Architecture.md              # Este documento
 │   ├── FEATURES.md                  # Backlog vivo
-│   └── WORKFLOW.md                  # Workflow + subagentes + Playwright
+│   └── WORKFLOW.md                  # Loop por feature (agente) + Playwright
 ├── prisma/
 │   ├── schema.prisma
 │   └── seed.ts
