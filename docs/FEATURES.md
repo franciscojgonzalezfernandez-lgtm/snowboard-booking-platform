@@ -1,6 +1,6 @@
 # FEATURES — Backlog vivo
 
-**Fuente de verdad del scope por ticket.** Cada feature requiere su ticket aquí antes de delegar a cualquier subagente. Ver [`WORKFLOW.md`](./WORKFLOW.md) para el loop Plan → Build → Review → Test.
+**Fuente de verdad del scope por ticket.** Cada feature requiere su ticket aquí antes de escribir código. Ver [`WORKFLOW.md`](./WORKFLOW.md) para el loop por feature.
 
 **Estados:** `backlog | in-progress | review | done | blocked`
 **Prioridad:** `P0` bloqueante MVP · `P1` MVP nice-to-have · `P2` post-MVP

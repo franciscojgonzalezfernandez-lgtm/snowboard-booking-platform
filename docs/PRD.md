@@ -694,5 +694,5 @@ Ver Diagrama 4 (Estructura de páginas públicas + home) en el documento de disc
 
 - [`Architecture.md`](./Architecture.md) — stack, modelo de datos, integraciones, ADRs.
 - [`FEATURES.md`](./FEATURES.md) — backlog vivo (tickets accionables).
-- [`WORKFLOW.md`](./WORKFLOW.md) — workflow con subagentes y reglas Playwright per-feature.
+- [`WORKFLOW.md`](./WORKFLOW.md) — loop por feature llevado por el agente y reglas Playwright per-feature.
 - [`../CLAUDE.md`](../CLAUDE.md) — reglas operativas para el agente.

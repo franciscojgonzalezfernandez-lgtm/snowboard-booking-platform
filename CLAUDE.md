@@ -13,7 +13,7 @@
 - [`docs/PRD.md`](docs/PRD.md) — producto/negocio.
 - [`docs/Architecture.md`](docs/Architecture.md) — stack, modelo de datos, integraciones, ADRs.
 - [`docs/FEATURES.md`](docs/FEATURES.md) — backlog vivo (fuente de verdad del scope por ticket).
-- [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — workflow con subagentes + reglas Playwright per-feature.
+- [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — loop por feature llevado por el agente + reglas Playwright per-feature.
 
 ---
 
@@ -311,7 +311,7 @@ Trivial commits (typo, rename mecánico) pueden llevar body de una línea, pero 
 - Prefer Server Components and Server Actions
 - Use Prisma transactions for multi-table mutations
 - Reference `docs/PRD.md` (qué hace) y `docs/Architecture.md` (cómo está construido) when in doubt about requirements
-- Toda nueva feature debe tener su ticket en `docs/FEATURES.md` antes de delegar a un subagente
+- Toda nueva feature debe tener su ticket en `docs/FEATURES.md` antes de escribir código (el agente lo crea si no existe)
 
 **Never:**
 - Substitute the stack (no Drizzle, no Auth.js, no SendGrid, no other ORM)
@@ -333,7 +333,7 @@ Resolved since the original list: pricing per duration (F-080 editor + seeded `S
 
 ---
 
-**Last updated:** 2026-07-22
+**Last updated:** 2026-12-08
 
 ## graphify
 
