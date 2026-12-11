@@ -154,7 +154,7 @@ This isn't "I used Copilot to autocomplete." This is a full agentic pipeline. Ev
 | [`docs/PRD.md`](docs/PRD.md) | Product + business: personas, KPIs, cancellation policy, monetization |
 | [`docs/Architecture.md`](docs/Architecture.md) | Data model, integrations, ADRs |
 | [`docs/FEATURES.md`](docs/FEATURES.md) | Living backlog. **No ticket → no work.** Source of truth for scope |
-| [`docs/WORKFLOW.md`](docs/WORKFLOW.md) | Subagent orchestration: Plan → Build → Review → Test |
+| [`docs/WORKFLOW.md`](docs/WORKFLOW.md) | Agent-led feature loop: ticket → plan → build → verify → review → PR |
 
 ### 2. Feature loop
 
@@ -361,7 +361,7 @@ booking-platform/
 │   ├── PRD.md                      ← product/business: personas, KPIs, policies
 │   ├── Architecture.md             ← data model, integrations, ADRs
 │   ├── FEATURES.md                 ← living backlog (source of truth for scope)
-│   ├── WORKFLOW.md                 ← subagent orchestration
+│   ├── WORKFLOW.md                 ← agent-led feature loop
 │   ├── design-system.md            ← editorial tokens, typography, spacing
 │   ├── screenshots/                ← README product screenshots
 │   └── diagrams/                   ← Archify architecture + data-flow exports

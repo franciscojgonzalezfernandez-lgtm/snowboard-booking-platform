@@ -41,22 +41,36 @@ export async function runExpirePendingCron(
   }
   const ids = stale.map((b) => b.id);
 
-  // Re-assert the status + cutoff guard so a booking that confirmed between the
-  // snapshot and now is not clobbered back to PAYMENT_FAILED.
-  const result = await deps.prisma.booking.updateMany({
-    where: { id: { in: ids }, status: "PENDING_PAYMENT", createdAt: { lt: cutoff } },
-    // `notes` flags expiry as the cause so admin queries can tell apart rows
-    // that timed out from rows flipped by a real Stripe `payment_failed` event
-    // (those carry a `failureReason` populated from `last_payment_error`).
-    data: { status: "PAYMENT_FAILED", notes: "expired time" },
-  });
+  // F-162: the booking flip and the credit release are ONE transaction. As two
+  // separate writes, a crash (or timeout) between them left the bookings
+  // PAYMENT_FAILED with their credits LOCKED forever: the next sweep never sees
+  // those bookings again (they are no longer PENDING_PAYMENT), so nothing would
+  // ever unlock the credits.
+  const [result, released] = await deps.prisma.$transaction(async (tx) => {
+    // Re-assert the status + cutoff guard so a booking that confirmed between
+    // the snapshot and now is not clobbered back to PAYMENT_FAILED.
+    const flipped = await tx.booking.updateMany({
+      where: { id: { in: ids }, status: "PENDING_PAYMENT", createdAt: { lt: cutoff } },
+      // `notes` flags expiry as the cause so admin queries can tell apart rows
+      // that timed out from rows flipped by a real Stripe `payment_failed` event
+      // (those carry a `failureReason` populated from `last_payment_error`).
+      data: { status: "PAYMENT_FAILED", notes: "expired time" },
+    });
 
-  // F-060: return credits that were locked by these expired drafts. The
-  // `status: LOCKED` guard means a credit already settled to USED (the booking
-  // actually confirmed in the race window) is left untouched.
-  const released = await deps.prisma.accountCredit.updateMany({
-    where: { lockedByBookingId: { in: ids }, status: "LOCKED" },
-    data: { status: "ACTIVE", lockedByBookingId: null },
+    // F-060: return credits that were locked by these expired drafts. The
+    // `status: LOCKED` guard means a credit already settled to USED is left
+    // untouched; the `lockedByBooking.status` guard (F-162) means a booking that
+    // confirmed in the race window — and so was NOT flipped above — keeps its
+    // lock until the webhook settles it to USED.
+    const unlocked = await tx.accountCredit.updateMany({
+      where: {
+        lockedByBookingId: { in: ids },
+        status: "LOCKED",
+        lockedByBooking: { status: "PAYMENT_FAILED" },
+      },
+      data: { status: "ACTIVE", lockedByBookingId: null },
+    });
+    return [flipped, unlocked] as const;
   });
 
   return {

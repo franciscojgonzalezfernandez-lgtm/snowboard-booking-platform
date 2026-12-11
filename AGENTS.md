@@ -9,7 +9,7 @@ Supporting docs, in reading order when scope is unclear:
 - [`docs/PRD.md`](docs/PRD.md) — product/business
 - [`docs/Architecture.md`](docs/Architecture.md) — data model, integrations, ADRs
 - [`docs/FEATURES.md`](docs/FEATURES.md) — living backlog, source of truth for ticket scope
-- [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — subagent workflow + Playwright rules
+- [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — agent-led feature loop + Playwright rules
 
 Where CLAUDE.md says "Claude", read it as "the agent". No conventions are defined here — this file was previously a near-duplicate of CLAUDE.md and drifted badly (stale serif typography, EN-no-prefix URLs, `(booking)` route group); it is now a pointer so that can't happen again.
 

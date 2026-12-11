@@ -1,8 +1,8 @@
 # WORKFLOW — Snowboard Booking Platform
 
-Workflow operativo para implementar features con subagentes. Léelo al inicio de cada sesión.
+Workflow operativo para implementar features con un agente (Claude Code u otro). Léelo al inicio de cada sesión.
 
-**Fuente de verdad del scope:** [`FEATURES.md`](./FEATURES.md). Sin ticket, no se delega.
+**Fuente de verdad del scope:** [`FEATURES.md`](./FEATURES.md). Sin ticket, no se escribe código.
 
 ### Qué NO vive aquí
 
@@ -11,23 +11,33 @@ Workflow operativo para implementar features con subagentes. Léelo al inicio de
 - **Convenciones de código + naming + git ritual + design rules** → [`../CLAUDE.md`](../CLAUDE.md).
 - **Scope por ticket + AC binarios** → [`FEATURES.md`](./FEATURES.md).
 
-WORKFLOW solo cubre: cómo orquestar subagentes + skills + tests + repriorización por feature.
+WORKFLOW solo cubre: quién decide qué, el loop por feature, tests y repriorización.
 
 ---
 
-## Loop por feature: Plan → Build → Review → Test
+## Loop por feature (lo lleva el agente de punta a punta)
 
-| Fase | Herramienta | Cuándo |
-|---|---|---|
-| A. Locate | `caveman:cavecrew-investigator` | Solo si el feature toca código existente ("¿dónde vive X?", "¿quién llama a Y?"). Skip en greenfield. |
-| B. Plan | Subagente `Plan` (no edita) | Default para features ≥3 archivos o lógica no trivial. Skip en typo/rename/función única. |
-| C. Build | `caveman:cavecrew-builder` (1-2 archivos) o main thread directo (multi-archivo) | Nunca delegar edits a `general-purpose` — pierde contexto. |
-| D. Review | `caveman:cavecrew-reviewer` (diff) + skill `playwright-skill` (E2E/visual) + skill `impeccable` (UI design) + skill `security-review` (pre-merge `main`) | Obligatorio antes de `done`. |
+El owner da el objetivo (en cualquier idioma) y toma las decisiones que son suyas. El agente es dueño del resto del loop y decide él mismo cuándo delegar. Ya no hay una tabla fija de subagentes por fase (retirada el 2026-12-08: la orquestación del agente funcionaba mejor que el reparto manual de roles).
 
-### Reglas duras
-- Sin ticket en `FEATURES.md` → sin subagente. El ticket = scope.
-- `Plan` agent **no edita**. Builder **no crea archivos** no listados en el ticket. Reviewer **no propone refactors** fuera de scope.
-- Cambios al stack o convenciones (`CLAUDE.md`) son su propio ticket — nunca side-effect de otro feature.
+| Paso | Qué hace el agente |
+|---|---|
+| 1. Ticket | Busca el siguiente F-number libre (`origin/main` + PRs abiertas + ramas remotas) y escribe el ticket en `FEATURES.md` con AC binarios. |
+| 2. Plan | Lee el código (`graphify query` primero), elige el diseño y para a preguntar solo si hay una decisión del owner (ver abajo). |
+| 3. Build | Worktree por ticket, código, migración, tests. |
+| 4. Verify | Vitest, Playwright y, cuando aplica, contra la BD `dev` o el navegador real. Reporta los resultados tal cual, fallos incluidos. |
+| 5. Review | `/code-review` sobre el diff; `security-review` obligatorio si toca dinero, auth, webhooks o cron; `impeccable` si toca UI. |
+| 6. Ship | Commit (`Qué/Por qué/Cómo verificar/Refs`) + push + PR. PR abierta = ticket hecho. |
+
+### Delegación (criterio del agente)
+- Por defecto, trabajo inline: lo que se resuelve con unas pocas lecturas o edits no se delega.
+- Subagentes para búsquedas amplias o comprobaciones independientes cuyo resultado vuelve al mismo turno.
+- Sesiones paralelas para tickets independientes (cada una con su worktree y su PR).
+- Workflows multi-agente solo si el owner lo pide explícitamente (son caros).
+
+### Decisiones del owner (el agente pregunta, no asume)
+- **Merge a `main`** y cualquier operación sobre la BD de producción.
+- Precios, dinero, políticas de cancelación/créditos y cualquier cambio de negocio.
+- Cambios de stack o de convenciones (`CLAUDE.md`): son su propio ticket, nunca efecto lateral de otro.
 
 ---
 
@@ -59,7 +69,7 @@ npx playwright test e2e/f-0XX-*.spec.ts --workers=1
 ```
 
 - **`--workers=1` para specs que escriben en la BD** (auth, admin, instructor, funnel). Todos apuntan a la **misma** branch de Neon, así que dos workers mutando las mismas filas se pisan; además saturan la compilación on-demand de `next dev` y los signups empiezan a dar timeout. Los specs de sólo lectura sí toleran el `fullyParallel` del config.
-- **`BETTER_AUTH_URL` hay que sobreescribirlo**: `.env.local` apunta a producción y Better Auth rechaza el origin con `Invalid origin: http://localhost:3000`; el síntoma es que cualquier paso de signup se queda colgado.
+- **`BETTER_AUTH_URL` debe coincidir con el puerto**: `.env.local` (que apunta a la rama Neon `dev`) trae `http://localhost:3000`. Si levantas el server en otro puerto, sobreescríbelo; si no, Better Auth rechaza el origin (`Invalid origin`) y cualquier paso de signup se queda colgado.
 - Un spec que crea estado global (abrir un día, crear instructores) **debe limpiarlo por fecha o id, no por prefijo de email** — el modo "All" del admin abre el día para *todos* los instructores activos, seed incluidos.
 
 ---
@@ -87,7 +97,7 @@ npx playwright test e2e/f-0XX-*.spec.ts --workers=1
 ### Ritual de repriorización
 
 - **Cuándo:** inicio de sesión + fin de sprint.
-- **Cómo (main thread, sin subagente):**
+- **Cómo (el agente, inline):**
   1. Leer `FEATURES.md`.
   2. Marcar `done` los cerrados.
   3. Revisar `blocked` — ¿desbloqueable hoy?
@@ -128,6 +138,7 @@ Skills instalados global pero NO auto-activos aquí: `huashu-design`, `taste`, `
 - [ ] Branch es `f-XXX-kebab-slug` cortada desde `main` actualizado — no piggyback sobre branch de ticket previo.
 - [ ] PR abierta contra `main` con título `feat(f-XXX): <título>` (o `chore(f-XXX): …`).
 - [ ] Tests verdes en CI (lint + typecheck + vitest + playwright smoke).
+- [ ] `/code-review` pasado sobre el diff.
 - [ ] Si toca UI: review con skill `impeccable`.
 - [ ] Si toca auth/pagos/webhooks/cron: review con skill `security-review`.
 - [ ] Ticket en `FEATURES.md` actualizado a `done` (o `review`).

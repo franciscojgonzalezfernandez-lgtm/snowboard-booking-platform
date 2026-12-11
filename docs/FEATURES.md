@@ -1,6 +1,6 @@
 # FEATURES — Backlog vivo
 
-**Fuente de verdad del scope por ticket.** Cada feature requiere su ticket aquí antes de delegar a cualquier subagente. Ver [`WORKFLOW.md`](./WORKFLOW.md) para el loop Plan → Build → Review → Test.
+**Fuente de verdad del scope por ticket.** Cada feature requiere su ticket aquí antes de escribir código. Ver [`WORKFLOW.md`](./WORKFLOW.md) para el loop por feature.
 
 **Estados:** `backlog | in-progress | review | done | blocked`
 **Prioridad:** `P0` bloqueante MVP · `P1` MVP nice-to-have · `P2` post-MVP
@@ -3550,10 +3550,30 @@ Las 28 acciones GenScore quedan cubiertas; F-148 es aditivo (gap de la auditorí
   - [x] `npm audit` → 0 vulnerabilidades sin cambiar de major en el runtime (Next 15, Prisma 6, React 19).
   - [x] `next` + `eslint-config-next` 15.5.29; `better-auth` ^1.7.26; `@sentry/nextjs` ^10.78.0; `zod`, `ws`, `shadcn`, `happy-dom`, `vitest` parcheados.
   - [x] `@better-auth/cli` eliminado de devDependencies (sin uso en código; arrastraba `drizzle-orm` vulnerable). Se sigue invocando con `npx @better-auth/cli generate`.
-  - [x] `overrides`: `postcss` dentro de `next` (Next fija 8.4.31), `deepmerge-ts` ^8 (`@prisma/config`, hasta F-111), `glob` en `@sentry/bundler-plugins`, `minimatch` en `@ts-morph/common`, `brace-expansion@1`.
+  - [x] `overrides`: `postcss` dentro de `next` (Next fija 8.4.31), `deepmerge-ts` ^8 y `effect` ^3.22.6 (`@prisma/config`, hasta F-111), `glob` en `@sentry/bundler-plugins`, `minimatch` ^11.0.12 en `@ts-morph/common`, `brace-expansion@1`.
+  - [x] Re-audit 2026-12-11 (advisories nuevos tras el merge de `main`): `cross-spawn` 7.1.2, `terser` 5.51.4, `minimatch` 11.0.12, `effect` 3.22.6 → 0 de nuevo.
 - Tests: typecheck + lint + Vitest (698) + `next build` + Playwright auth/marketing (login locales, embedded login, magic-link callback, static marketing) contra build en puerto dedicado. `f-077-admin-bookings` falla igual en `main` (FK en cleanup sobre la BD dev compartida) — preexistente, no relacionado.
 - Notas: retirar los `overrides` cuando suban los padres (Next 16 / Prisma 7 vía F-111 / Sentry 11).
 - Refs: F-160, F-111, `package.json`, `package-lock.json`
+
+### F-162 — Booking consistency: DB guard against slot double-booking + atomic expire-pending sweep
+
+- Sprint: robustez · Estado: in-progress (2026-12-07) · Prioridad: P1
+- Motivación: la revisión de arquitectura/ACID (artifact "Booking Architecture and ACID", 2026-12-07) dejó dos gaps de severidad media tras F-161 (dedup del webhook):
+  1. **Doble reserva de un slot.** `lib/booking/create-draft.ts` comprueba disponibilidad (`instructorAvailableAt`) **fuera** de su `$transaction`, y nada en el esquema impide dos reservas vivas solapadas del mismo instructor. Dos drafts concurrentes para el mismo slot pasan ambos el check y ambos commitean (y ambos pagan). Reproducido contra la rama Neon `dev`: sin guard, dos drafts en paralelo crean dos reservas.
+  2. **Sweep `expire-pending` no atómico.** `lib/cron/expire-pending.ts` hace el flip `PENDING_PAYMENT → PAYMENT_FAILED` y la liberación de créditos (`LOCKED → ACTIVE`) como dos escrituras sueltas. Un crash entre ambas deja créditos `LOCKED` para siempre (el siguiente sweep ya no ve la reserva).
+- Diseño:
+  - **Exclusion constraint** `Booking_instructor_slot_no_overlap` (`btree_gist`): `EXCLUDE USING gist ("instructorId" WITH =, booking_slot_range(date, anchorTime, duration) WITH &&) WHERE status IN (PENDING_PAYMENT, CONFIRMED, COMPLETED)` — mismos estados que `OCCUPYING_STATUSES` del engine. Rango `[)` → back-to-back permitido (`BUFFER_MINUTES = 0`). Sin columna nueva: `booking_slot_range()` es una función SQL `IMMUTABLE` usada como expresión de índice, así el modelo Prisma no cambia y `migrate diff` ignora constraint/función/extensión. Se descartó `pg_advisory_xact_lock` + re-check: depende de que cada writer futuro se acuerde del lock; el constraint protege cualquier escritura.
+  - `create-draft` mapea la violación (SQLSTATE 23P01; Prisma la entrega como `PrismaClientUnknownRequestError` con el nombre del constraint en el mensaje, tanto con el adapter Neon como nativo) al `SLOT_TAKEN` existente (`lib/booking/slot-overlap.ts`). La transacción entera hace rollback (incluidos locks de créditos) y no se crea PaymentIntent.
+  - `expire-pending`: flip + release dentro de un `prisma.$transaction`; además la release sólo toca créditos cuya reserva quedó `PAYMENT_FAILED` (una reserva confirmada en la ventana de carrera conserva su lock hasta que el webhook lo liquide).
+- AC:
+  - [x] Migración `20261207120000_f162_booking_no_overlap` aplicada en `dev` (vía `migrate diff`/`db execute`/`migrate resolve`, sin reset).
+  - [x] Dos drafts en paralelo para el mismo slot → exactamente uno OK, el otro `SLOT_TAKEN`.
+  - [x] Solape parcial (otra hora de inicio) rechazado; back-to-back permitido.
+  - [x] Crash en la release de créditos → rollback del flip; el siguiente sweep reintenta ambos.
+- Tests: Vitest unit (`create-draft.test.ts` mapeo 23P01 + zero-charge + otros errores propagan; `expire-pending.test.ts` atomicidad/rollback/confirmada-a-mitad). Integración opt-in contra la DB `dev`: `tests/integration/f-162-slot-race.test.ts` (`RUN_DB_TESTS=1`); verificado que falla sin el constraint.
+- Notas: el deploy a prod falla en `migrate deploy` si prod tuviera reservas vivas solapadas (hoy clean-slate F-154). F-157 (reschedule, PR #220) debe tratar 23P01 al mover una reserva a un slot ocupado.
+- Refs: F-162, F-161, F-060, F-122, `lib/booking/create-draft.ts`, `lib/booking/slot-overlap.ts`, `lib/cron/expire-pending.ts`, `lib/booking-engine/availability.ts`, `prisma/migrations/20261207120000_f162_booking_no_overlap`
 
 ---
 
