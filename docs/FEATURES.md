@@ -3544,7 +3544,7 @@ Las 28 acciones GenScore quedan cubiertas; F-148 es aditivo (gap de la auditorí
 
 ### F-162 — Booking consistency: DB guard against slot double-booking + atomic expire-pending sweep
 
-- Sprint: robustez · Estado: in-progress (2026-12-07) · Prioridad: P1
+- Sprint: robustez · Estado: done (2026-12-07, PR #225) · Prioridad: P1
 - Motivación: la revisión de arquitectura/ACID (artifact "Booking Architecture and ACID", 2026-12-07) dejó dos gaps de severidad media tras F-161 (dedup del webhook):
   1. **Doble reserva de un slot.** `lib/booking/create-draft.ts` comprueba disponibilidad (`instructorAvailableAt`) **fuera** de su `$transaction`, y nada en el esquema impide dos reservas vivas solapadas del mismo instructor. Dos drafts concurrentes para el mismo slot pasan ambos el check y ambos commitean (y ambos pagan). Reproducido contra la rama Neon `dev`: sin guard, dos drafts en paralelo crean dos reservas.
   2. **Sweep `expire-pending` no atómico.** `lib/cron/expire-pending.ts` hace el flip `PENDING_PAYMENT → PAYMENT_FAILED` y la liberación de créditos (`LOCKED → ACTIVE`) como dos escrituras sueltas. Un crash entre ambas deja créditos `LOCKED` para siempre (el siguiente sweep ya no ve la reserva).
@@ -3560,6 +3560,18 @@ Las 28 acciones GenScore quedan cubiertas; F-148 es aditivo (gap de la auditorí
 - Tests: Vitest unit (`create-draft.test.ts` mapeo 23P01 + zero-charge + otros errores propagan; `expire-pending.test.ts` atomicidad/rollback/confirmada-a-mitad). Integración opt-in contra la DB `dev`: `tests/integration/f-162-slot-race.test.ts` (`RUN_DB_TESTS=1`); verificado que falla sin el constraint.
 - Notas: el deploy a prod falla en `migrate deploy` si prod tuviera reservas vivas solapadas (hoy clean-slate F-154). F-157 (reschedule, PR #220) debe tratar 23P01 al mover una reserva a un slot ocupado.
 - Refs: F-162, F-161, F-060, F-122, `lib/booking/create-draft.ts`, `lib/booking/slot-overlap.ts`, `lib/cron/expire-pending.ts`, `lib/booking-engine/availability.ts`, `prisma/migrations/20261207120000_f162_booking_no_overlap`
+
+### F-163 — `db-migrate` deja de intentar el seed en producción
+
+- Sprint: robustez · Estado: review (2026-12-14) · Prioridad: P2
+- Motivación: el job `migrate-main` ejecutaba `npm run db:seed` tras cada migración en `main`, pero `prisma/seed.ts` se niega a correr contra producción (borra disponibilidad y sobrescribe el perfil del instructor). La migración se aplicaba y el job acababa en rojo igualmente (confirmado en los runs del 2026-10-23 y 2026-12-07), así que un fallo real de migración pasaría desapercibido.
+- AC:
+  - [x] `migrate-main` sólo ejecuta `prisma migrate deploy`; `migrate-dev` sigue migrando y resembrando.
+  - [x] Un cambio sólo en `prisma/seed.ts` ya no dispara el job en `main`.
+  - [x] La guarda de producción de `prisma/seed.ts` no se toca.
+  - [ ] Verificación real: el siguiente merge con migración termina en verde.
+- Tests: Vitest (`tests/seed.test.ts`) comprueba que el job de producción migra y no siembra.
+- Refs: F-163, F-037, F-143, F-162, `.github/workflows/db-migrate.yml`
 
 ---
 

@@ -1,15 +1,18 @@
 name: db-migrate
 
-# Apply pending Prisma migrations + reseed the relevant Neon branch whenever a
-# PR touches the schema, the migrations folder, or the seed script. Keeps the
+# Apply pending Prisma migrations to the relevant Neon branch whenever a change
+# touches the schema or the migrations folder. Neon `dev` is also reseeded (and
+# runs on seed-script changes too); production is never seeded. Keeps the
 # Neon `dev` and `main` branches aligned with the code so previews and local
 # development never read a stale schema.
 #
 # Triggers:
 #   - pull_request → run against the `dev` Neon branch (so the PR author can
 #     validate against an already-migrated copy as soon as the PR opens).
-#   - push to main → run against the `main` Neon branch (production) right
-#     after the merge.
+#   - push to main → migrate the `main` Neon branch (production) right after
+#     the merge. Migrations ONLY (F-163): the seed wipes availability and
+#     overwrites the instructor profile, so prisma/seed.ts refuses to run
+#     against production.
 #
 # Required repository secrets:
 #   NEON_DEV_DATABASE_URL  / NEON_DEV_DIRECT_URL
@@ -29,7 +32,6 @@ on:
     paths:
       - "prisma/schema.prisma"
       - "prisma/migrations/**"
-      - "prisma/seed.ts"
   workflow_dispatch:
     inputs:
       target:
@@ -88,7 +90,7 @@ jobs:
         run: npm run db:seed
 
   migrate-main:
-    name: "migrate + seed → Neon main"
+    name: "migrate → Neon main"
     if: |
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.target == 'main')
@@ -125,6 +127,3 @@ jobs:
 
       - name: Prisma migrate deploy (main)
         run: npx prisma migrate deploy
-
-      - name: Prisma db seed (main)
-        run: npm run db:seed

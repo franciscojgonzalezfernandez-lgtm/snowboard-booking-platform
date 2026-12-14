@@ -103,3 +103,26 @@ describe("prisma/seed.ts (F-039)", () => {
     expect(seedSource).toMatch(/priceCentsByDuration:\s*INITIAL_PRICE_CENTS/);
   });
 });
+
+describe("db-migrate.yml (F-163)", () => {
+  const workflow = readFileSync(
+    path.resolve(__dirname, "../.github/workflows/db-migrate.yml"),
+    "utf8",
+  );
+  const devJobStart = workflow.indexOf("\n  migrate-dev:");
+  const mainJobStart = workflow.indexOf("\n  migrate-main:");
+  const devJob = workflow.slice(devJobStart, mainJobStart);
+  const mainJob = workflow.slice(mainJobStart);
+
+  it("migrates production but never seeds it (the seed is destructive)", () => {
+    expect(devJobStart).toBeGreaterThan(-1);
+    expect(mainJobStart).toBeGreaterThan(devJobStart);
+    expect(mainJob).toContain("npx prisma migrate deploy");
+    expect(mainJob).not.toMatch(/db:seed|db seed/);
+  });
+
+  it("still migrates and reseeds the dev branch", () => {
+    expect(devJob).toContain("npx prisma migrate deploy");
+    expect(devJob).toContain("npm run db:seed");
+  });
+});
