@@ -3324,15 +3324,20 @@ Diagnóstico: **casi nunca te nombra ni te cita, pero cuando lo hace rankeas bie
 ### F-148 — Infra AEO: reglas de crawlers IA + llms.txt + fix FAQ JSON-LD
 
 - Sprint: 7 · Estado: backlog · Prioridad: P1
-- Depende de: —
+- Depende de: — (las AC de `/api/availability` esperan a F-165)
 - Motivación: gap detectado en la auditoría del repo (no está en GenScore). Sin reglas de crawlers IA ni un llms.txt sólido, el contenido nuevo no se sirve bien para respuestas de IA. Además el test del `FAQPage` JSON-LD está marcado como intermitente (known issues de este archivo) y bloquea F-145.
 - AC:
   - [ ] `app/robots.ts`: reglas explícitas para `GPTBot`, `OAI-SearchBot`, `ChatGPT-User`, `ClaudeBot`, `Claude-Web`, `PerplexityBot`, `Google-Extended` — por defecto **allow** (queremos visibilidad IA)
   - [ ] `app/llms.txt/route.ts`: variantes por locale + `llms-full.txt`; evaluar generación automática desde rutas/blog en vez de mantenimiento manual
   - [x] Verificar/arreglar el test del `FAQPage` JSON-LD (dependencia de F-145) — hecho en el primer PR de F-145: `e2e/f-097-faq.spec.ts` cogía el **primer** `ld+json` (el `LocalBusiness` que el layout inyecta en toda página marketing, F-100) en vez del `FAQPage`; ahora filtra por `@type`. Aserto obsoleto, no regresión
+- AC — ampliación 2026-12-14 (auditoría de agentes, Sprint 8). Hoy `robots.txt` prohíbe `/{locale}/reservar` y `/api`, así que un agente que lo respete no puede ver ni el funnel ni la disponibilidad:
+  - [ ] Permitir `/{locale}/reservar` (con y sin query) y `/api/availability/`; mantener `disallow` en `/{locale}/reservar/pago`, `/{locale}/reservar/exito`, `/{locale}/dashboard`, `/admin`, `/instructor` y el resto de `/api`
+  - [ ] `/{locale}/reservar*` emite `robots: noindex, follow` (hoy **no** emite ninguno) y `/api/availability/*` responde con `X-Robots-Tag: noindex`. Sale en el mismo PR que la apertura: sin ello Google podría indexar las variantes con query
+  - [ ] `llms.txt` gana una sección "How to book": plantilla de enlace (`/en/reservar?d=&dt=&t=&i=&l=`), valores de `d` (`ONE_HOUR`, `TWO_HOURS`, `INTENSIVE` = 4 h, `FULL_DAY` = 6 h), endpoints de disponibilidad con ejemplo, política de cancelación, y aviso explícito de que **el pago lo hace siempre la persona**
+  - Gotcha: un grupo `User-agent` específico **sustituye** al de `*`, no se suma. Cada regla por bot debe repetir la lista completa de `disallow`
 - Tests: E2E de `/robots.txt` afirma las reglas de UA; E2E de `/llms.txt` (+ variantes) responde 200 `text/plain`; el test del FAQPage vuelve a verde de forma estable.
 - Decisiones pendientes: ¿bloquear algún crawler IA de entrenamiento (`Google-Extended`, `GPTBot`) o permitir todos? Recomendado: permitir todos (objetivo = visibilidad).
-- Notas: Refs: `app/robots.ts`, `app/llms.txt/route.ts`.
+- Notas: Refs: `app/robots.ts`, `app/llms.txt/route.ts`, `app/(site)/[locale]/reservar/page.tsx`, F-164, F-165.
 
 ### F-149 — Autoridad off-site: listados y citaciones en agregadores
 
@@ -3393,6 +3398,107 @@ Diagnóstico: **casi nunca te nombra ni te cita, pero cuando lo hace rankeas bie
 | (gap de auditoría: crawlers IA + llms.txt) | — | F-148 |
 
 Las 28 acciones GenScore quedan cubiertas; F-148 es aditivo (gap de la auditoría del repo, no de GenScore).
+
+---
+
+## Sprint 8 — Reservas asistidas por agentes de IA
+
+**Objetivo:** que un asistente personal (ChatGPT, Claude, Gemini…) pueda encontrar un hueco real, preparar la reserva y entregar a la persona un enlace en el que sólo queda confirmar y pagar.
+
+**Principio:** *el agente prepara, la persona paga.* El agente nunca teclea una tarjeta, nunca retiene un slot y nunca verifica un email en nombre de nadie. Sprint 7 trata de que la IA nos **nombre**; éste, de que pueda **reservar**.
+
+**Auditoría (2026-12-14, código en `aa456b6` + producción):**
+
+| Paso del agente | Hoy | Ticket |
+| --- | --- | --- |
+| Leer la web | ✅ 200 para ClaudeBot/GPTBot/ChatGPT-User, HTML renderizado en servidor | — |
+| Entrar al funnel / consultar huecos | ❌ `robots.txt` prohíbe `/reservar` y `/api` | F-148 |
+| Consultar disponibilidad | ⚠️ API JSON pública, pero sin documentar y sin rate limit | F-148, F-165 |
+| Abrir el funnel prellenado | ✅ `?d&dt&t&i&l` ya aterriza en el paso 4 (login). ⚠️ `i=ANYONE` se queda en el paso 3, y nada lo documenta ni lo protege con tests | F-164 |
+| Identificarse | ❌ requiere clic en el inbox o Google (correcto, F-122) | F-167 |
+| Pagar | Siempre la persona (Payment Element) | — |
+| Medir | ❌ una visita desde un asistente cuenta como `DIRECT` u `OTHER` | F-166 |
+
+**Orden:** F-165 → F-148 → F-164 → F-166 → F-167 → F-168. F-165 va primero: no abrir la API a bots sin límite.
+
+### F-164 — Contrato de enlaces profundos del funnel + acción de reserva en JSON-LD
+
+- Sprint: 8 · Estado: backlog · Prioridad: P1
+- Depende de: F-148 (sin ella `robots.txt` bloquea el destino del enlace)
+- Motivación: los parámetros `d`, `dt`, `t`, `i`, `l` ya funcionan, pero son un detalle interno: cualquier refactor puede romper los enlaces que generen los agentes. El JSON-LD tampoco dice cómo reservar. Además, la URL de cada `Course`/`Offer` se construye a mano como `/{locale}/precios`, que en EN y DE es una redirección 307 y no la canónica.
+- AC:
+  - [ ] Un único builder/parser tipado del contrato, reutilizando `lib/booking/funnel-return.ts`; `use-booking-url-state.ts` y `reservar/page.tsx` consumen las mismas claves
+  - [ ] `i=ANYONE` con fecha y hora válidas resuelve al instructor disponible con la misma regla que la UI y llega al paso 4
+  - [ ] Enlace con hueco ya ocupado o parámetro inválido → el funnel abre en el último paso válido con un mensaje traducido (en/de/es), nunca un error
+  - [ ] `Course.url`/`Offer.url` usan la URL canónica por locale (helper de `lib/seo/hreflang.ts`); cada duración expone `potentialAction: ReserveAction` con `EntryPoint.urlTemplate` hacia el funnel con su `d`
+  - [ ] Los `<title>` del funnel dejan de decir "Snowboard Booking Platform" y usan "Ride Flumserberg" (`reservar/page.tsx`, `messages/{en,de,es}.json`, `app/root-shell.tsx`): es lo que un agente cita al usuario
+- Tests: Vitest del builder/parser (ida y vuelta, valores inválidos) y de `buildCourse`; E2E: enlace completo → paso 4, `ANYONE` → paso 4, hueco ocupado → paso 3 con mensaje.
+- Notas: `ReserveAction` es semántica para agentes; Google no promete rich result por ella.
+- Refs: F-164, F-100, F-102, F-134, F-147, `app/(site)/[locale]/reservar/use-booking-url-state.ts`, `lib/booking/funnel-return.ts`, `lib/seo/structured-data.ts`, `app/(site)/[locale]/(marketing)/precios/page.tsx`
+
+### F-165 — Rate limiting en la API de disponibilidad
+
+- Sprint: 8 · Estado: backlog · Prioridad: P1 (seguridad; bloquea abrir la API en F-148)
+- Depende de: —
+- Motivación: PRD §7.4 y CLAUDE.md exigen rate limiting en `availability`, y hoy no existe en el código. Con la API prohibida en robots el riesgo es bajo; al invitar a bots deja de serlo.
+- AC:
+  - [ ] Límite por IP en `/api/availability/*`; al superarlo → `429` con `Retry-After` y cuerpo JSON. Valor inicial propuesto: 60 req/min
+  - [ ] El uso normal del funnel (navegar meses + prefetch) nunca alcanza el límite
+  - [ ] Los bots legítimos **no** se bloquean: sin BotID ni challenge en rutas públicas, porque cerraría la puerta a los agentes que queremos
+  - [ ] Presupuesto intacto: disponibilidad p95 < 500 ms
+- Tests: script contra un preview: ráfaga → `429`; recorrido E2E del funnel sin ningún `429`.
+- Decisiones pendientes: **D-RATE** — regla en Vercel Firewall (recomendado: sin código ni servicio nuevo; comprobar antes plan y coste) vs Upstash Redis. Un contador en memoria no sirve: cada instancia llevaría su propia cuenta.
+- Refs: F-165, F-122, PRD §7.4, `app/api/availability/{calendar,slots,nearby}/route.ts`
+
+### F-166 — Canal de atribución "AI assistant"
+
+- Sprint: 8 · Estado: backlog · Prioridad: P2
+- Depende de: F-156
+- Motivación: sin esto no se sabe si el Sprint 7 y el 8 generan reservas. Hoy `parseAttribution` sólo mira la query: una visita con `utm_source=chatgpt.com` cae en `OTHER`, y una que sólo trae `Referer` queda como `DIRECT`.
+- AC:
+  - [ ] Nuevo valor `AI_ASSISTANT` en el enum `BookingSource` + migración
+  - [ ] `utm_source` **o**, si no hay UTM ni `?c=`, el host del `Referer` de un asistente conocido (chatgpt.com, perplexity.ai, claude.ai, gemini.google.com, copilot.microsoft.com) → `AI_ASSISTANT`, con el asistente en `utmSource`
+  - [ ] Comparación por host exacto o subdominio, nunca por substring; un `?c=` explícito sigue ganando
+  - [ ] Visible en `/admin/bookings` (filtro) y `/admin/campaigns`
+- Tests: Vitest de `parseAttribution` (cada host, precedencia, host parecido malicioso); E2E con cabecera `Referer`.
+- Notas: es un suelo, no una medida exacta: muchos asistentes no envían `Referer`. Sigue siendo first-touch y no se lee en ningún layout compartido (F-124). Migración contra la Neon `dev` compartida: ver el método sin reset de F-162.
+- Refs: F-166, F-156, F-124, `lib/attribution/parse.ts`, `middleware.ts`, `prisma/schema.prisma`
+
+### F-167 — "El agente prepara, la persona paga": enlace de reserva por email
+
+- Sprint: 8 · Estado: backlog · Prioridad: P2
+- Depende de: F-164, F-165
+- Motivación: el muro real es identificarse en el paso 4. El agente no puede (ni debe) abrir el inbox del cliente. Solución: el agente envía selección + email, y nosotros mandamos **a la persona** un magic link que la devuelve al funnel con todo elegido y la sesión iniciada. Un clic verifica el email, inicia sesión y deja sólo los datos del alumno y el pago.
+- Diseño: reutiliza el magic link de Better Auth con `callbackURL = buildFunnelReturnUrl(...)`. **No crea `Booking`, no retiene slot, no toca Stripe**, así que F-122 queda intacto y no hay camino de dinero nuevo.
+- AC:
+  - [ ] Función de servidor única (`lib/booking/request-link.ts`): valida con Zod duración, fecha, hora, instructor, idioma, locale y email, y comprueba que el hueco existe ahora
+  - [ ] Email propio en en/de/es con clase, fecha, hora y precio, que diga que lo pidió un asistente en su nombre y que **el hueco no está reservado hasta pagar**. Si no lo pidió, basta con ignorarlo
+  - [ ] Respuesta idéntica exista o no la cuenta (anti-enumeración)
+  - [ ] Anti-abuso: límite por IP **y** por email destinatario (propuesto: 3/hora), sin texto libre del llamante en el email. Sin esto sería un relay de spam con nuestro dominio
+  - [ ] Si al hacer clic el hueco ya no está → paso 3 con alternativas (comportamiento de F-164)
+  - [ ] Enlace caducado (hoy `MAGIC_LINK_EXPIRY_SECONDS` = 30 min, poco para un email que la persona no espera) → abre el funnel con la selección intacta y permite pedir otro; nunca un callejón sin salida
+  - [ ] La atribución `AI_ASSISTANT` viaja en el enlace: el clic suele ocurrir en un navegador sin la cookie `ride_attr`
+- Tests: Vitest (validación, hueco ocupado, límites, respuesta uniforme); E2E: solicitud → abrir el enlace → paso 4 con sesión y selección intacta; aserto de que no se crea ningún `Booking` ni PaymentIntent antes.
+- Alternativa descartada: guest checkout sin verificar email. Reabre el DoS de inventario que cerró F-122 y sólo ahorra un clic.
+- Notas: requiere `/security-review`. El endpoint público que la expone es F-168.
+- Refs: F-167, F-119, F-122, F-134, `lib/auth/index.ts`, `lib/booking/funnel-return.ts`, `lib/email/send-magic-link-email.tsx`
+
+### F-168 — Servidor MCP público + OpenAPI de disponibilidad
+
+- Sprint: 8 · Estado: backlog · Prioridad: P3
+- Depende de: F-164, F-165, F-167
+- Motivación: un agente con herramientas reserva mejor que uno que interpreta pantallas. MCP es el protocolo con el que los asistentes conectan herramientas externas.
+- AC:
+  - [ ] Endpoint MCP (HTTP) con cuatro herramientas: `list_lessons` (duraciones + precio efectivo CHF), `get_availability`, `get_booking_link` (devuelve la URL del funnel) y `send_booking_link` (F-167)
+  - [ ] Ninguna herramienta crea reservas, retiene slots, cobra, ni devuelve datos de clientes
+  - [ ] `list_lessons` devuelve el precio **efectivo** (promo F-141 incluida), el mismo que cobrará el servidor
+  - [ ] `/openapi.json` describe los endpoints de disponibilidad, generado desde los esquemas Zod de `lib/schemas/availability.ts`
+  - [ ] `llms.txt` enlaza ambos; el rate limit de F-165 cubre también este endpoint
+  - [ ] ADR en `docs/Architecture.md`: dependencia nueva y superficie pública
+- Tests: integración de cada herramienta (feliz + inválido); prueba manual con un cliente MCP real: "reserva 2 horas el sábado" termina en un enlace válido.
+- Decisiones pendientes: esperar a ver volumen en F-166 antes de construirlo. Con un instructor, F-148 + F-164 + F-167 pueden bastar.
+- Notas: publicar el servidor no hace que los asistentes lo usen solos: el usuario tiene que conectarlo o hay que listarlo en los directorios de cada asistente.
+- Refs: F-168, F-141, F-165, F-167, `lib/schemas/availability.ts`, `lib/booking-engine/cache.ts`, `docs/Architecture.md`
 
 ---
 
@@ -3584,3 +3690,5 @@ Las 28 acciones GenScore quedan cubiertas; F-148 es aditivo (gap de la auditorí
 | D-LEG   | Legal review general T&C + privacy + cancelación split (ADR-008) | Producción (no Sprint 1-3) | Contratar bufete antes de Sprint 5. Política de cancelación ya **no** es el bloqueante específico — pasó a cash/credit/forfeit en F-039b. |
 | D-LOGO  | Logo + hero photography            | Sprint 5 (landing)                | Owner produce antes de Sprint 5      |
 | D-PLACE | Google Place ID                    | Sprint 5 (email post-clase CTA)   | Confirmar perfil escuela en Sprint 5 |
+| D-RATE  | Rate limit de la API: Vercel Firewall vs Upstash | F-165 (y con ella F-148, F-167, F-168) | Owner confirma plan/coste de Vercel. Recomendado: Firewall |
+| D-AGENTPAY | Pago ejecutado por el propio agente (protocolos tipo ACP / AP2) | Nada: aparcado | Revisar tras la temporada 2026/27 con los datos de F-166; comprobar entonces el estado de los protocolos |
