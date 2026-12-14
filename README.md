@@ -239,10 +239,10 @@ Concurrency group cancels stale runs. PRs from forks degrade cleanly (no secrets
 
 ### `db-migrate.yml` — keep Neon branches in sync with the code
 
-Triggers on changes to `prisma/schema.prisma`, `prisma/migrations/**`, or `prisma/seed.ts`:
+Triggers on changes to `prisma/schema.prisma` or `prisma/migrations/**` (PRs also on `prisma/seed.ts`):
 
 - **PR** → `prisma migrate deploy` + reseed the Neon **`dev`** branch (which backs all previews + local dev).
-- **Push to `main`** → same against the Neon **`main`** branch (which backs production).
+- **Push to `main`** → `prisma migrate deploy` only, against the Neon **`main`** branch (which backs production). Never seeded: the seed is destructive and refuses to run there.
 
 No human runs `prisma migrate deploy` against prod. Ever. Drift is impossible by design.
 
@@ -266,7 +266,7 @@ PR opened ───────────────►  Vercel preview deplo
                               │
 review + green checks ─────►  merge to main
                               │
-                              ├─ db-migrate.yml (Neon main migrate + seed)
+                              ├─ db-migrate.yml (Neon main migrate only)
                               └─ Vercel production deploy
                                     │
                                     └─► post-deploy-smoke.yml (Playwright vs rideflumserberg.ch)
@@ -368,7 +368,7 @@ booking-platform/
 │
 ├── .github/workflows/
 │   ├── ci.yml                      ← lint · typecheck · unit · e2e smoke
-│   ├── db-migrate.yml              ← Neon dev/main auto-migrate + reseed
+│   ├── db-migrate.yml              ← Neon dev/main auto-migrate (+ reseed dev)
 │   └── post-deploy-smoke.yml       ← Playwright vs production URL
 │
 ├── app/
