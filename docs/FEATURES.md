@@ -3438,16 +3438,21 @@ Las 28 acciones GenScore quedan cubiertas; F-148 es aditivo (gap de la auditorí
 
 ### F-165 — Rate limiting en la API de disponibilidad
 
-- Sprint: 8 · Estado: backlog · Prioridad: P1 (seguridad; bloquea abrir la API en F-148)
+- Sprint: 8 · Estado: in-progress (2026-12-27, regla en borrador en Vercel, sin publicar) · Prioridad: P1 (seguridad; bloquea abrir la API en F-148)
 - Depende de: —
 - Motivación: PRD §7.4 y CLAUDE.md exigen rate limiting en `availability`, y hoy no existe en el código. Con la API prohibida en robots el riesgo es bajo; al invitar a bots deja de serlo.
 - AC:
-  - [ ] Límite por IP en `/api/availability/*`; al superarlo → `429` con `Retry-After` y cuerpo JSON. Valor inicial propuesto: 60 req/min
+  - [ ] Regla de Vercel Firewall sobre `/api/availability/`, por IP, 120 req/min; al superarlo → `429`. (La documentación de Vercel no menciona `Retry-After`: comprobar en la prueba y no prometerlo en `llms.txt`)
+  - [ ] Despliegue por fases, cada una publicada con el OK del owner: (1) sólo `log`; (2) revisar tráfico real; (3) pasar la acción a `429`
   - [ ] El uso normal del funnel (navegar meses + prefetch) nunca alcanza el límite
   - [ ] Los bots legítimos **no** se bloquean: sin BotID ni challenge en rutas públicas, porque cerraría la puerta a los agentes que queremos
   - [ ] Presupuesto intacto: disponibilidad p95 < 500 ms
 - Tests: script contra un preview: ráfaga → `429`; recorrido E2E del funnel sin ningún `429`.
-- Decisiones pendientes: **D-RATE** — regla en Vercel Firewall (recomendado: sin código ni servicio nuevo; comprobar antes plan y coste) vs Upstash Redis. Un contador en memoria no sirve: cada instancia llevaría su propia cuenta.
+- Decisión **D-RATE** (owner, 2026-12-27): Vercel Firewall. El proyecto está en plan Pro (hasta 40 reglas); cobro por uso según región.
+- Notas:
+  - 120 y no 60: el calendario precarga los huecos de cada día al pasar el ratón (`month-calendar.tsx`), así que recorrer tres meses rápido puede superar 60 peticiones en un minuto.
+  - Los contadores son por región de Vercel, y un asistente puede servir a muchos usuarios desde la misma IP: revisar ambos en la fase de `log` antes de bloquear.
+  - La regla vive en Vercel, no en el repo. Ver o cambiar: `vercel firewall rules inspect "Rate limit availability API"`.
 - Refs: F-165, F-122, PRD §7.4, `app/api/availability/{calendar,slots,nearby}/route.ts`
 
 ### F-166 — Canal de atribución "AI assistant"
@@ -3690,5 +3695,5 @@ Las 28 acciones GenScore quedan cubiertas; F-148 es aditivo (gap de la auditorí
 | D-LEG   | Legal review general T&C + privacy + cancelación split (ADR-008) | Producción (no Sprint 1-3) | Contratar bufete antes de Sprint 5. Política de cancelación ya **no** es el bloqueante específico — pasó a cash/credit/forfeit en F-039b. |
 | D-LOGO  | Logo + hero photography            | Sprint 5 (landing)                | Owner produce antes de Sprint 5      |
 | D-PLACE | Google Place ID                    | Sprint 5 (email post-clase CTA)   | Confirmar perfil escuela en Sprint 5 |
-| D-RATE  | Rate limit de la API: Vercel Firewall vs Upstash | F-165 (y con ella F-148, F-167, F-168) | Owner confirma plan/coste de Vercel. Recomendado: Firewall |
+| D-RATE  | Rate limit de la API: Vercel Firewall vs Upstash | ✅ Resuelto (2026-12-27): **Vercel Firewall** | Owner aprueba cada publicación de la regla (F-165) |
 | D-AGENTPAY | Pago ejecutado por el propio agente (protocolos tipo ACP / AP2) | Nada: aparcado | Revisar tras la temporada 2026/27 con los datos de F-166; comprobar entonces el estado de los protocolos |
